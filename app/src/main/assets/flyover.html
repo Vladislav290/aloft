@@ -1,0 +1,209 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<script>
+  // A 3x phone screen would draw 2.25 times the pixels of 2x for no visible gain in motion.
+  const realRatio = window.devicePixelRatio || 1;
+  Object.defineProperty(window, 'devicePixelRatio', { get: () => Math.min(realRatio, 2) });
+</script>
+<link href="https://api.mapbox.com/mapbox-gl-js/v3.37.1/mapbox-gl.css" rel="stylesheet">
+<script src="https://api.mapbox.com/mapbox-gl-js/v3.37.1/mapbox-gl.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d12; }
+  #map { position: fixed; inset: 0; }
+  /* Darkens and cools the whole picture under clouds and rain, like real overcast light. */
+  #grade { position: fixed; inset: 0; background: #fff; mix-blend-mode: multiply; pointer-events: none; transition: background 1.2s; }
+  #flash { position: fixed; inset: 0; background: #dfe6ff; opacity: 0; pointer-events: none; }
+  .mapboxgl-ctrl-bottom-left, .mapboxgl-ctrl-bottom-right { bottom: 232px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="grade"></div>
+<div id="flash"></div>
+<script>
+  // Filled in by the app: { token, lat, lon, scene }. A scene is
+  // { light: dawn|day|dusk|night, rain, snow, fog, cloud: 0..1, storm: bool }.
+  const P = __PARAMS__;
+  const bridge = window.AloftBridge;
+  let scene = P.scene;
+  let map = null;
+  let styled = false;
+  const GROUND = ['aloft-europe', 'aloft-national'];
+
+  const mix = (a, b, t) => a + (b - a) * t;
+  const hex = (c) => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
+  const blend = (a, b, t) => {
+    const x = hex(a), y = hex(b);
+    // Hex again, so a blended colour can be blended once more.
+    return '#' + x.map((v, i) => Math.round(mix(v, y[i], t)).toString(16).padStart(2, '0')).join('');
+  };
+
+  // Air colours for clear and for overcast weather at each time of day.
+  const AIR = {
+    dawn:  { haze: ['#f3c9a8', '#b9b4b8'], high: ['#7f9cd0', '#8d919c'], space: ['#5d78b0', '#757a86'] },
+    day:   { haze: ['#dfeaf6', '#c3c8cf'], high: ['#5f93d8', '#969ca6'], space: ['#3f78c8', '#868c97'] },
+    dusk:  { haze: ['#f0a878', '#a89a9c'], high: ['#6b6fa8', '#757482'], space: ['#3c4480', '#5b5c6a'] },
+    night: { haze: ['#1c2438', '#2a2c36'], high: ['#0c1226', '#1b1d27'], space: ['#04060f', '#12131a'] }
+  };
+
+  // Also called by the app while the time slider moves.
+  window.applyScene = (next) => {
+    scene = next;
+    if (!styled) return;
+    const S = scene, night = S.light === 'night';
+    const grey = Math.max(S.cloud * S.cloud, S.fog);
+    map.setConfigProperty('basemap', 'lightPreset', S.light);
+
+    // The town itself: warm plaster when dry, darker when wet, white roofs in snow.
+    const wall = blend(blend('#ead9c8', '#b7aaa0', Math.max(S.rain, 0.12 * S.cloud)), '#f4f7fb', Math.min(1, S.snow * 1.2));
+    const set = (k, v) => map.setConfigProperty('basemap', k, v);
+    set('colorBuildings', wall);
+    set('colorMode3dLandmarks', S.snow > 0.01 ? 'custom' : 'default');
+    if (S.snow > 0.01) set('color3dLandmarkRoofs', '#f7faff');
+    // Over sharp aerial photos drawn roads only get in the way, except at night as lit streets.
+    const road = night ? 'hsla(34, 75%, 62%, 0.55)' : (P.national ? 'hsla(0, 0%, 100%, 0)' : 'hsla(220, 12%, 88%, 0.45)');
+    for (const k of ['colorRoads', 'colorTrunks', 'colorMotorways']) set(k, road);
+    set('roadsBrightness', night ? 0.8 : 0.4);
+
+    const air = AIR[S.light] || AIR.day;
+    const near = mix(mix(1.5, 0.5, S.cloud), -0.5, S.fog);
+    const far = mix(mix(14, 8, S.cloud), 0.7, S.fog);
+    map.setFog({
+      range: [near, far],
+      'horizon-blend': mix(0.06, 0.25, grey),
+      color: blend(air.haze[0], air.haze[1], grey),
+      'high-color': blend(air.high[0], air.high[1], grey),
+      'space-color': blend(air.space[0], air.space[1], grey),
+      'star-intensity': night ? 0.7 * (1 - S.cloud) : 0
+    });
+
+    // Density is given as a plain number, so it does not fade out at lower zooms.
+    map.setRain(S.rain > 0.01 ? {
+      density: mix(0.25, 1.0, S.rain),
+      intensity: mix(0.5, 1.0, S.rain),
+      color: night ? '#8f9ab3' : '#b4bac8',
+      opacity: mix(0.35, 0.6, S.rain),
+      vignette: mix(0.2, 0.7, S.rain),
+      'vignette-color': night ? '#05070d' : '#464b55',
+      direction: [0, 80],
+      'droplet-size': [0.9, 15],
+      'distortion-strength': 0.2,
+      'center-thinning': 0.1
+    } : null);
+    map.setSnow(S.snow > 0.01 ? {
+      density: mix(0.4, 1.0, S.snow),
+      intensity: mix(0.6, 1.0, S.snow),
+      color: '#ffffff',
+      opacity: night ? 0.8 : 1,
+      direction: [0, 50],
+      'flake-size': mix(0.6, 0.95, S.snow),
+      vignette: 0.25,
+      'vignette-color': night ? '#1b2233' : '#ffffff',
+      'center-thinning': 0.1
+    } : null);
+
+    const dim = night ? 0.06 * S.cloud : 0.26 * S.cloud + 0.22 * S.rain - 0.16 * S.snow - 0.12 * S.fog;
+    const v = 255 * (1 - Math.max(0, dim));
+    document.getElementById('grade').style.background =
+      `rgb(${Math.round(v * 0.97)},${Math.round(v * 0.985)},${Math.round(Math.min(255, v * 1.02))})`;
+
+    // Ground: greyer when overcast, darker when wet, pale when it snows.
+    for (const id of GROUND) {
+      if (!map.getLayer(id)) continue;
+      map.setPaintProperty(id, 'raster-emissive-strength', night ? 0.22 : (S.light === 'day' ? 0 : 0.12));
+      map.setPaintProperty(id, 'raster-saturation', -0.35 * S.cloud - 0.5 * S.snow);
+      map.setPaintProperty(id, 'raster-brightness-max', 1 - 0.2 * S.rain);
+      map.setPaintProperty(id, 'raster-brightness-min', 0.5 * S.snow);
+    }
+  };
+
+  // Lightning: a strong flash and a weaker second one, every few seconds in a storm.
+  const flash = document.getElementById('flash');
+  const strike = () => {
+    if (scene.storm) {
+      flash.animate(
+        [{ opacity: 0 }, { opacity: 0.55, offset: 0.06 }, { opacity: 0.05, offset: 0.3 }, { opacity: 0.3, offset: 0.38 }, { opacity: 0 }],
+        { duration: 650, easing: 'ease-out' });
+    }
+    setTimeout(strike, 3500 + Math.random() * 7000);
+  };
+  setTimeout(strike, 5000);
+
+  try {
+    mapboxgl.accessToken = P.token;
+    map = new mapboxgl.Map({
+      container: 'map',
+      // Standard, not Standard Satellite: only this one has 3D buildings and landmarks.
+      style: 'mapbox://styles/mapbox/standard',
+      center: [P.lon, P.lat],
+      zoom: 13.2,
+      pitch: 45,
+      bearing: -35,
+      maxPitch: 80,
+      antialias: true,
+      config: {
+        basemap: {
+          lightPreset: scene.light,
+          show3dObjects: true,
+          show3dFacades: true,
+          showPedestrianRoads: false,
+          showAdminBoundaries: false,
+          showPointOfInterestLabels: false,
+          showTransitLabels: false,
+          showRoadLabels: false,
+          showPlaceLabels: false
+        }
+      }
+    });
+
+    map.on('style.load', () => {
+      map.addSource('aloft-dem', { type: 'raster-dem', url: 'mapbox://mapbox.mapbox-terrain-dem-v1', tileSize: 512, maxzoom: 14 });
+      map.setTerrain({ source: 'aloft-dem', exaggeration: 1.1 });
+      // Real imagery on the ground, under the roads and buildings of the Standard style:
+      // Sentinel-2 everywhere, and the country's own sharp orthophotos on top where they are open.
+      const ground = (id, img, minzoom) => {
+        if (!img) return;
+        map.addSource(id, { type: 'raster', tiles: [img.url], tileSize: 256, minzoom, maxzoom: img.maxZoom, attribution: img.credit });
+        map.addLayer({ id, type: 'raster', source: id, slot: 'bottom', paint: { 'raster-fade-duration': 500 } });
+      };
+      ground('aloft-europe', P.europe, 0);
+      ground('aloft-national', P.national, 12);
+      styled = true;
+      window.applyScene(scene);
+      bridge && bridge.onReady();
+      // Glide in from above, then circle the place.
+      map.easeTo({ zoom: 15.7, pitch: 68, bearing: 0, duration: 7000, easing: t => 1 - Math.pow(1 - t, 3) });
+      pausedUntil = performance.now() + 7100;
+      requestAnimationFrame(orbit);
+    });
+
+    // A slow drone orbit that yields to touch and resumes when the user lets go.
+    let last = 0, pausedUntil = 0;
+    const orbit = (t) => {
+      const dt = Math.min(t - last, 100);
+      last = t;
+      if (t > pausedUntil && !map.isEasing()) map.setBearing(map.getBearing() + dt * 0.0025);
+      requestAnimationFrame(orbit);
+    };
+    const pause = () => { pausedUntil = Math.max(pausedUntil, performance.now() + 5000); };
+    ['touchstart', 'touchmove', 'mousedown', 'wheel'].forEach(e => map.getCanvas().addEventListener(e, pause, { passive: true }));
+
+    map.once('idle', () => console.log('map idle'));
+    map.on('error', (e) => {
+      const err = (e && e.error) || {};
+      // Imagery tiles may be missing past a border; the map is fine without them.
+      if (e && e.sourceId && e.sourceId.startsWith('aloft-')) return;
+      console.error('map error ' + (err.status || '') + ' ' + (err.message || ''));
+      // One missing tile is not worth a message; a refused token or no style is.
+      if (!styled || err.status === 401 || err.status === 403) bridge && bridge.onError(String(err.status || err.message || 'error'));
+    });
+  } catch (err) {
+    console.error('map failed ' + (err && err.message));
+    bridge && bridge.onError(String(err && err.message || err));
+  }
+</script>
+</body>
+</html>
